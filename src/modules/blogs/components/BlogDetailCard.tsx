@@ -90,11 +90,61 @@ function parseLines(pContent: string): string[][] {
 }
 
 /**
+ * Removes spacer blocks the WYSIWYG editor leaves behind — empty
+ * `<p>&nbsp;</p>`, `<p><br>&nbsp;</p>`, blank `<li>`/headings, etc. Each one
+ * renders as a full blank line (plus paragraph margin), and editors often
+ * stack 5–10 in a row after tables, producing huge white gaps. Media-only
+ * blocks and blocks containing a nested element of the same tag (where a
+ * regex match could end at the wrong closing tag) are never touched.
+ */
+function stripSpacerBlocks(html: string): string {
+  return html.replace(
+    /<(p|li|h[1-6]|blockquote|div)(\s[^>]*)?>([\s\S]*?)<\/\1>/gi,
+    (match, tag: string, _attrs: string | undefined, inner: string) => {
+      if (new RegExp(`<${tag}\\b`, 'i').test(inner)) return match
+      if (/<(img|picture|video|iframe|table|ul|ol|svg)\b/i.test(inner)) return match
+      const text = inner
+        .replace(/<[^>]*>/g, '')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/\u00a0/g, ' ')
+      return text.trim() ? match : ''
+    },
+  )
+}
+
+/**
+ * Trims leading/trailing `<br>` runs (plus surrounding `&nbsp;`/whitespace)
+ * inside a block, e.g. `<p>text<br>&nbsp;</p>` or `<p><br>&nbsp;text</p>`.
+ * Only runs that actually contain a `<br>` are touched, so `&nbsp;`
+ * separators in pseudo-table source rows are left alone.
+ */
+function trimBlockEdgeBreaks(html: string): string {
+  return html.replace(
+    /<(p|li|td|th|h[1-6])(\s[^>]*)?>([\s\S]*?)<\/\1>/gi,
+    (match, tag: string, attrs: string | undefined, inner: string) => {
+      let out = inner
+      const lead = out.match(/^(?:\s|&nbsp;|<br\s*\/?>)+/i)
+      if (lead && /<br/i.test(lead[0]) && out.slice(lead[0].length).trim()) {
+        out = out.slice(lead[0].length)
+      }
+      const trail = out.match(/(?:\s|&nbsp;|<br\s*\/?>)+$/i)
+      if (trail && /<br/i.test(trail[0])) {
+        out = out.slice(0, out.length - trail[0].length)
+      }
+      return out === inner ? match : `<${tag}${attrs ?? ''}>${out}</${tag}>`
+    },
+  )
+}
+
+/**
  * Transforms raw blog HTML:
  * 1. Converts pseudo-tables (lines separated by <br/> with multiple &nbsp;)
  *    into clean semantic HTML tables with thead, tbody, and responsive containers.
- * 2. Normalizes native WYSIWYG <table> elements (strips fixed widths and inline borders,
+ * 2. Strips empty spacer blocks (<p>&nbsp;</p> runs left by the editor)
+ *    that would otherwise render as large blank gaps.
+ * 3. Normalizes native WYSIWYG <table> elements (strips fixed widths and inline borders,
  *    wraps in responsive scroll containers).
+ * 4. Trims stray leading/trailing <br> runs inside blocks.
  */
 function formatBlogHtml(html: string): string {
   if (!html) return html
@@ -184,7 +234,11 @@ function formatBlogHtml(html: string): string {
     result = result.slice(0, first.startIndex) + tableHtml + result.slice(last.endIndex)
   }
 
-  // 2. Wrap and clean any native <table> elements that aren't already wrapped in blog-table-container
+  // 2. Drop empty spacer blocks (runs of <p>&nbsp;</p> etc.) before wrapping
+  //    tables, so their margins/line-height don't leave blank gaps behind.
+  result = stripSpacerBlocks(result)
+
+  // 3. Wrap and clean any native <table> elements that aren't already wrapped in blog-table-container
   result = result.replace(
     /(<div class="blog-table-container">[\s\S]*?<\/div>)|(<table([\s\S]*?)>([\s\S]*?)<\/table>)/gi,
     (_match, alreadyWrapped, _tableTag, attrs, content) => {
@@ -201,6 +255,10 @@ function formatBlogHtml(html: string): string {
       return `<div class="blog-table-container"><table class="blog-table" ${cleanAttrs}>${content}</table></div>`
     },
   )
+
+  // 4. Trim stray <br> runs at block edges (e.g. `<p>text<br>&nbsp;</p>`,
+  //    `<td>Maximum tenure<br>&nbsp;</td>` left by the editor).
+  result = trimBlockEdgeBreaks(result)
 
   return result
 }
